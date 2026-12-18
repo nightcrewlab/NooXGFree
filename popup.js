@@ -30,6 +30,7 @@ const translations = {
     claim_unsafe: "Epic sayfası ücretsiz doğrulanamadı, hiçbir şeye basılmadı. Sekmeyi kontrol et.",
     claim_limit: "Epic şu an yeni ücretsiz oyuna izin vermiyor. 24 saat sonra dene.",
     claim_manual: "Epic'te işlem tamamlanamadı. Açılan sekmeden devam et.",
+    claim_wrong_offer: "Epic bu oyunu bu yoldan vermiyor. Oyunun sayfası açıldı, oradan \"Al\"a bas.",
     claim_library: "Kütüphaneye ekle",
     claim_library_hint: "Bu kategorideki alınmamış içerikleri hesabına ekler.",
     claim_done: "{n} içerik kütüphaneye eklendi",
@@ -76,6 +77,7 @@ const translations = {
     claim_unsafe: "Couldn't confirm the Epic page is free, nothing was clicked. Check the tab.",
     claim_limit: "Epic isn't allowing more free games now. Try again in 24 hours.",
     claim_manual: "Couldn't finish on Epic. Continue on the opened tab.",
+    claim_wrong_offer: "Epic doesn't hand out this game this way. Its store page is open, press \"Get\" there.",
     claim_library: "Add to library",
     claim_library_hint: "Adds the unclaimed items in this category to your account.",
     claim_done: "{n} items added to library",
@@ -122,6 +124,7 @@ const translations = {
     claim_unsafe: "Epic-Seite nicht als kostenlos bestätigt, nichts wurde geklickt. Prüfe den Tab.",
     claim_limit: "Epic erlaubt gerade keine weiteren Gratisspiele. Versuche es in 24 Stunden.",
     claim_manual: "Auf Epic nicht abgeschlossen. Mach im geöffneten Tab weiter.",
+    claim_wrong_offer: "Epic gibt dieses Spiel so nicht heraus. Die Spielseite ist offen, klicke dort auf \"Holen\".",
     claim_library: "Zur Bibliothek",
     claim_library_hint: "Fügt die offenen Inhalte dieser Kategorie deinem Konto hinzu.",
     claim_done: "{n} Inhalte hinzugefügt",
@@ -313,6 +316,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     else if (res?.reason === 'unsafe') text = t.claim_unsafe;
     else if (res?.reason === 'limit') text = t.claim_limit;
     else if (res?.reason === 'manual') text = t.claim_manual;
+    else if (res?.reason === 'wrongOffer') text = t.claim_wrong_offer;
     else if (res && !res.reason) {
       if (failed === 0) { text = owned > 0 || needsBase.length === 0 ? fill(t.claim_done) : ''; type = 'ok'; }
       else text = owned > 0 ? fill(t.claim_partial) : t.claim_failed;
@@ -325,7 +329,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         type = 'error';
       }
     }
-    showStatus(els.claimStatus, text, type, needsBase.length > 0 ? 9000 : 5000);
+    // Epic bir şeyi değiştirdiyse nerede takıldığı görünsün (ör. hata kodu ya da adım adı)
+    if (res?.detail && type === 'error') text = `${text} (${res.detail})`;
+    showStatus(els.claimStatus, text, type, needsBase.length > 0 || res?.detail ? 9000 : 5000);
   }
 
   function runClaim(key) {

@@ -70,6 +70,7 @@ Your support helps keep development going 🚀
 - **Tech**: Vanilla JavaScript + CSS
 - **Data sources**:
   - Epic Games: `freeGamesPromotions` API
+    - Alma: gerçek teklif katalogdan doğrulanır (tatil "gizemli oyun" kasası gibi doğrudan alınamayan kayıtlar dahil); önce `/purchase`, açılmazsa mağazanın yeni `/checkout` oturum akışı denenir. Sonuç ekran metninden değil, ödeme sunucusunun yanıtından ve Epic'teki sahiplikten okunur. Takılırsa nedeni popup'ta ve `epicLastClaim` kaydında görünür.
   - Steam: Store arama + appdetails
   - Fab: `limited-time-free` sayfasındaki gömülü JSON (site değişirse güncelleme gerekebilir)
 - **Update interval**: 2 hours (Chrome alarms)

@@ -2,6 +2,8 @@
 
 const EPIC_FREE_GAMES_URL = 'https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions?locale=tr&country=TR&allowCountries=TR';
 const EPIC_PURCHASE_URL = 'https://store.epicgames.com/purchase';
+const EPIC_STORE_ORIGIN = 'https://store.epicgames.com';
+const EPIC_COUNTRY = 'TR';
 const STEAM_SPECIALS_URL = 'https://store.steampowered.com/search/?maxprice=free&specials=1';
 const STEAM_LICENSES_URL = 'https://store.steampowered.com/account/licenses/';
 const FAB_LIMITED_TIME_FREE_URL_TR = 'https://www.fab.com/tr/limited-time-free';
@@ -169,6 +171,13 @@ async function fetchEpicGames() {
             displayTitle = "Gizemli Oyun (Kasa)";
         }
 
+        // Tatil "gizemli oyun" kasası gibi kayıtlarda teklif oyunun kendisi değil, doğrudan alınamayan ortak bir tekliftir.
+        // Bunların gerçek teklifi katalogda aranır (epicResolveOffers).
+        const isVault = game.offerType === 'OTHERS'
+          || (game.categories || []).some(c => c?.path === 'freegames/vaulted')
+          || /mystery/i.test(game.urlSlug || '');
+        const productSlug = customSlug || game.productSlug || null;
+
         // Listeye Eklerken HEM image HEM thumbnail olarak gönderiyoruz
         games.push({
           title: displayTitle,
@@ -178,16 +187,57 @@ async function fetchEpicGames() {
           endDate: new Date(activePromo.endDate).getTime(),
           platform: 'Epic Games',
           // Toplu ödeme sayfası için (gizemli oyunların gerçek teklifi henüz yok)
-          ...(isMystery ? {} : { offerId: game.id, namespace: game.namespace })
+          ...(isMystery ? {} : {
+            offerId: game.id,
+            namespace: game.namespace,
+            searchTitle: game.title,
+            productSlug: productSlug && productSlug !== '[]' ? productSlug.replace('/home', '') : null,
+            ...(isVault ? { needsResolve: true, promoOfferId: game.id } : {})
+          })
         });
       }
     });
-    
-    return games;
+
+    // Bulunamazsa kayıt olduğu gibi kalır; alma sırasında mağaza sayfasının içinden tekrar denenir
+    return await epicResolveOffers(games, EPIC_STORE_ORIGIN, EPIC_COUNTRY).catch(() => games);
   } catch (error) {
     console.error("Epic Games verisi çekilirken hata oluştu:", error);
     return null;
   }
+}
+
+// Gerçek teklifi Epic kataloğunda arar: o ülkede fiyatı 0 olan, kasa teklifi olmayan ve
+// sayfa adresi (ya da tam adı) eşleşen tek teklif. Emin olunamazsa kayda dokunulmaz.
+// Dışarıdaki hiçbir şeyi kullanmaz: arka planda (base = mağaza adresi) da mağaza sayfasında (base = '') da çalışır.
+async function epicResolveOffers(games, base, country) {
+  const query = 'query nooxFind($keywords:String,$country:String!,$locale:String){Catalog{searchStore(keywords:$keywords,country:$country,locale:$locale,count:20){elements{title id namespace offerType productSlug urlSlug offerMappings{pageSlug} price(country:$country){totalPrice{discountPrice}}}}}}';
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const slugsOf = (e) => [e.productSlug, e.urlSlug, ...(e.offerMappings || []).map(m => m?.pageSlug)].filter(Boolean);
+  const out = [];
+  for (const game of games) {
+    if (!game?.needsResolve || !game.searchTitle) { out.push(game); continue; }
+    try {
+      const res = await fetch(`${base}/graphql`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, variables: { keywords: game.searchTitle, country, locale: 'tr' } })
+      });
+      const elements = res.ok ? ((await res.json())?.data?.Catalog?.searchStore?.elements || []) : [];
+      const free = elements.filter(e => e?.id && e.namespace && e.offerType !== 'OTHERS'
+        && e.id !== game.promoOfferId && e.price?.totalPrice?.discountPrice === 0);
+      const bySlug = game.productSlug ? free.filter(e => slugsOf(e).includes(game.productSlug)) : [];
+      const byTitle = free.filter(e => norm(e.title) === norm(game.searchTitle));
+      const pickOne = (list) => list.length === 1 ? list[0] : (list.filter(e => e.offerType === 'BASE_GAME').length === 1 ? list.find(e => e.offerType === 'BASE_GAME') : null);
+      const pick = pickOne(bySlug) || pickOne(byTitle);
+      if (pick) {
+        out.push({ ...game, offerId: pick.id, namespace: pick.namespace, needsResolve: false });
+        continue;
+      }
+    } catch (_) {}
+    out.push(game);
+  }
+  return out;
 }
 
 async function fetchSteamGames() {
@@ -554,60 +604,147 @@ async function fabPrepareInPage(items) {
   return result;
 }
 
-// Epic ödeme sayfasında çalışır (Epic mağazası veya Fab'ın içindeki aynı ödeme sayfası). Yalnızca sayfa ücretsiz olduğunu her yönden doğrularsa "Kütüphaneye ekle"ye basar.
-// Doğrulama sayfanın kendi dil metinleriyle yapılır, Epic'in dili ne olursa olsun çalışır.
+// Epic ödeme sayfasında çalışır (Epic mağazası /purchase ya da /checkout, veya Fab'ın içindeki aynı ödeme sayfası).
+// Yalnızca sayfa ücretsiz olduğunu birden çok yönden doğrularsa "Kütüphaneye ekle"ye basar.
+// Her adım tek bir işarete bağlı değildir: Epic bir metni ya da yapıyı değiştirirse diğer işaretler devreye girer,
+// hiçbiri doğrulamazsa hiçbir şeye basılmaz ve nerede durduğu (diag) geri döner.
+// Sonuç ekrandaki yazıdan değil, önce ödeme sunucusunun yanıtından ve Epic'teki sahiplik bilgisinden okunur.
 // Güvenlik doğrulaması (captcha) çıkarsa çözülmez: kullanıcıya bırakılır.
 async function epicClaimInPage(expectedOfferIds, opts) {
-  const { readyMs = 20000, doneMs = 30000, stepMs = 300, resumeOnly = false } = opts || {};
+  const { readyMs = 20000, doneMs = 30000, stepMs = 300, resumeOnly = false, offers = null } = opts || {};
   const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  const diag = { path: location.pathname + location.hash, step: 'start' };
+  const done = (result) => ({ ...result, diag });
   const root = () => document.getElementById('purchase-app');
-  const messages = () => window.i18n?.messageProperties;
+  const messages = () => window.i18n?.messageProperties || null;
 
-  // true: tıklanabilir, string: durma nedeni, null: sayfa henüz hazır değil
+  // Ödeme sunucusunun sipariş yanıtları dinlenir: sonuç ekranda yazmasa da hata kodu buradan okunur
+  if (!window.__nooxNet) {
+    const net = window.__nooxNet = [];
+    const keep = (url, status, body) => {
+      if (/order/i.test(String(url))) net.push({ status, body: String(body || '').slice(0, 2000) });
+    };
+    const xhrOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.addEventListener('loadend', () => {
+        let body = '';
+        try { body = this.responseType === '' || this.responseType === 'text' ? this.responseText : JSON.stringify(this.response); } catch (_) {}
+        keep(url, this.status, body);
+      });
+      return xhrOpen.apply(this, arguments);
+    };
+    const pageFetch = window.fetch;
+    window.fetch = async function (...args) {
+      const res = await pageFetch.apply(this, args);
+      try {
+        const url = String(args[0]?.url || args[0]);
+        if (/order/i.test(url)) keep(url, res.status, await res.clone().text());
+      } catch (_) {}
+      return res;
+    };
+  }
+
+  const readServer = () => {
+    const last = window.__nooxNet[window.__nooxNet.length - 1];
+    if (!last) return null;
+    if (last.status >= 200 && last.status < 300) return { ok: true };
+    let code = '';
+    try { code = JSON.parse(last.body)?.errorCode || ''; } catch (_) {}
+    code = code || `http_${last.status}`;
+    diag.errorCode = code;
+    if (/already_owned|purchase_limit_error/.test(code)) return { status: 'already' };
+    if (/throttled|captcha\.decline/.test(code)) return { reason: 'limit' };
+    if (/captcha/.test(code)) return null; // doğrulama isteniyor: aşağıda captcha olarak yakalanır
+    if (/invalid_offer|code_redemption/.test(code)) return { reason: 'wrongOffer' };
+    return { reason: 'failed' };
+  };
+
+  // Epic'e "bu teklif hesabımda mı" diye sorar. Fab sayfasında (veya teklif bilgisi yoksa) null döner.
+  const ownedNow = async () => {
+    if (!offers?.length || location.hostname !== 'store.epicgames.com') return null;
+    const query = 'query nooxOwned($namespace:String!,$offerId:String!){Launcher{entitledOfferItems(namespace:$namespace,offerId:$offerId){entitledToAllItemsInOffer entitledToAnyItemInOffer}}}';
+    try {
+      return await Promise.all(offers.map(async (o) => {
+        const res = await fetch('/graphql', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, variables: { namespace: o.namespace, offerId: o.offerId } })
+        });
+        const e = (await res.json())?.data?.Launcher?.entitledOfferItems;
+        return !!(e?.entitledToAllItemsInOffer && e?.entitledToAnyItemInOffer);
+      }));
+    } catch (_) {
+      return null;
+    }
+  };
+
+  // true yerine düğme döner: tıklanabilir. string: durma nedeni. null: sayfa henüz hazır değil.
   const checkFree = () => {
     const data = window.__epic_web_purchase_dataPreload;
-    const m = messages();
-    const onEpic = location.hostname === 'store.epicgames.com' && location.pathname.startsWith('/purchase');
+    const onEpic = location.hostname === 'store.epicgames.com' && /^\/(purchase|checkout)/.test(location.pathname);
     const onFab = location.hostname === 'www.fab.com' && location.pathname.startsWith('/payment/web/purchase');
     if (!onEpic && !onFab) return 'unsafe';
-    if (!data?.identityId || !m) return 'login';
+    if (!data) { diag.step = 'preload'; return null; }
+    if (!data.identityId) return 'login';
 
-    // 1) Sayfadaki ürünler tam olarak bizim istediklerimiz mi
+    // 1) Sayfadaki ürünler tam olarak bizim istediklerimiz mi (değilse başka yoldan denenir, basılmaz)
     const ids = (data.lineOffers || []).map(o => o.offerId);
-    if (ids.length !== expectedOfferIds.length || !expectedOfferIds.every(id => ids.includes(id))) return 'unsafe';
+    if (ids.length !== expectedOfferIds.length || !expectedOfferIds.every(id => ids.includes(id))) {
+      diag.step = 'offers';
+      return 'nopage';
+    }
 
     const app = root();
-    if (!app) return null;
+    if (!app) { diag.step = 'app'; return null; }
+    const m = messages() || {};
+    const buttons = [...app.querySelectorAll('button')]
+      .filter(b => !b.closest('[id^="talon_"]'))
+      .map(b => ({ node: b, text: b.textContent.trim() }));
 
     // 2) Ödeme düğmesi varsa kesinlikle dokunma
-    const buttons = [...app.querySelectorAll('button')].map(b => ({ node: b, text: b.textContent.trim() }));
     const paidLabels = ['pay.now', 'subscribe.now', 'extend.subscription', 'add.funds'].map(k => m[k]).filter(Boolean);
     if (buttons.some(b => paidLabels.includes(b.text))) return 'unsafe';
 
-    // 3) Görünen tüm fiyatlar sıfır olmalı
-    // Fiyat sembolle (₺) ya da para birimi koduyla (TRY 0.00) yazılabilir
+    // 3) Görünen tüm fiyatlar sıfır olmalı. Fiyat sembolle (₺) ya da para birimi koduyla (TRY 0.00) yazılabilir.
     const symbol = (data.currencies || []).find(c => c.code === data.currency)?.symbol;
-    if (!symbol || !data.currency) return 'unsafe';
+    const marks = [symbol, data.currency].filter(Boolean);
+    if (marks.length === 0) return 'unsafe';
     const prices = [...app.querySelectorAll('*')]
-      .filter(n => n.children.length === 0 && (n.textContent.includes(symbol) || n.textContent.includes(data.currency)) && /\d/.test(n.textContent))
+      .filter(n => n.children.length === 0 && marks.some(k => n.textContent.includes(k)) && /\d/.test(n.textContent))
       .map(n => n.textContent);
     if (prices.some(p => /[1-9]/.test(p))) return 'unsafe';
+    diag.prices = prices.length;
+    if (prices.length === 0) { diag.step = 'price'; return null; }
 
-    // 4) "Bu ücretsizdir" metni ve tek bir "Kütüphaneye ekle" düğmesi
-    const addLabel = m['add.to.library'];
+    // 4) "Bu ücretsizdir" işareti: Epic'in kendi metni ya da ücretsiz ödeme ekranının adresi
     const freeText = m['free.checkout.desc'];
-    if (!addLabel || !freeText) return 'unsafe';
-    const addButtons = buttons.filter(b => b.text === addLabel);
-    if (prices.length === 0 || addButtons.length !== 1 || addButtons[0].node.disabled) return null;
-    if (!app.innerText.includes(freeText)) return null;
-    return addButtons[0].node;
+    const freeShown = (!!freeText && app.innerText.includes(freeText)) || /free/i.test(location.hash);
+    const enabled = buttons.filter(b => !b.node.disabled && b.node.getClientRects().length > 0);
+    diag.step = 'button';
+    diag.freeShown = freeShown;
+    diag.buttons = enabled.length;
+    if (!freeShown) return null;
+
+    // 5) Düğme önce Epic'in kendi "Kütüphaneye ekle" metniyle; metin değiştiyse sayfadaki tek düğme olarak bulunur
+    const addLabel = m['add.to.library'];
+    const byLabel = addLabel ? enabled.filter(b => b.text === addLabel) : [];
+    if (byLabel.length === 1) return byLabel[0].node;
+    if (byLabel.length === 0 && enabled.length === 1) return enabled[0].node;
+    return null;
   };
 
   const challengeVisible = () => {
     const box = document.querySelector('[id^="talon_container_"]');
-    if (!box) return false;
-    const style = getComputedStyle(box);
-    return style.visibility === 'visible' && Number(style.opacity) > 0;
+    if (box) {
+      const style = getComputedStyle(box);
+      if (style.visibility === 'visible' && Number(style.opacity) > 0) return true;
+    }
+    // Doğrulama penceresi doğrudan sayfada da açılabilir
+    return [...document.querySelectorAll('iframe')].some((f) => {
+      if (!/captcha|challenge/i.test(f.src) || !/challenge/i.test(f.src)) return false;
+      const r = f.getBoundingClientRect();
+      return r.width > 100 && r.height > 100 && getComputedStyle(f).visibility === 'visible';
+    });
   };
 
   const readOutcome = () => {
@@ -624,29 +761,70 @@ async function epicClaimInPage(expectedOfferIds, opts) {
     let target = null;
     for (let waited = 0; !target; waited += stepMs) {
       const check = checkFree();
-      if (typeof check === 'string') return { reason: check };
+      if (typeof check === 'string') return done({ reason: check });
       if (check) target = check;
-      else if (waited >= readyMs) return { reason: 'manual' };
+      else if (waited >= readyMs) return done({ reason: diag.step === 'preload' ? 'nopage' : 'manual' });
       else await sleep(stepMs);
     }
+    window.__nooxNet.length = 0;
+    diag.step = 'clicked';
     target.click();
   }
 
+  let lastOwnedCheck = -Infinity;
   for (let waited = 0; waited < doneMs; waited += stepMs) {
-    const outcome = readOutcome();
-    if (outcome) return outcome;
-    if (!resumeOnly && challengeVisible()) return { reason: 'captcha' };
+    const server = readServer();
+    if (server && !server.ok) return done({ ...server, owned: await ownedNow() });
+    const text = readOutcome();
+    if (text) return done({ ...text, owned: await ownedNow() });
+    // Sunucu siparişi kabul ettiyse: Epic'e sorulabiliyorsa sahiplikle doğrulanır, sorulamıyorsa (Fab) kabul sayılır
+    if (server?.ok && !offers?.length) return done({ status: 'claimed' });
+    if (waited - lastOwnedCheck >= 2000 || (server?.ok && waited - lastOwnedCheck >= 600)) {
+      lastOwnedCheck = waited;
+      const owned = await ownedNow();
+      if (owned && owned.every(Boolean)) return done({ status: 'claimed', owned });
+    }
+    if (!resumeOnly && challengeVisible()) return done({ reason: 'captcha' });
     await sleep(stepMs);
   }
-  return { reason: resumeOnly ? 'captcha' : 'manual' };
+  const owned = await ownedNow();
+  if (owned && owned.every(Boolean)) return done({ status: 'claimed', owned });
+  return done({ reason: resumeOnly ? 'captcha' : 'manual', owned });
+}
+
+// Mağazanın yeni ödeme akışı: Epic'in kendi "Al" düğmesinin yaptığı gibi bir ödeme oturumu açar ve adresini döndürür.
+// Eski /purchase adresi çalışmazsa yedek yol olarak kullanılır. Sipariş vermez, yalnızca ödeme sayfasını hazırlar.
+async function epicCreateCheckoutInPage(offers) {
+  if (location.hostname !== 'store.epicgames.com') return { reason: 'unsafe' };
+  const csrf = decodeURIComponent(document.cookie.match(/(?:^|;\s*)egs-csrf=([^;]+)/)?.[1] || '');
+  if (!csrf) return { reason: 'login', detail: 'csrf' };
+  try {
+    const res = await fetch('/proxy/api/purchase/session', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-CSRF-Token': csrf },
+      body: JSON.stringify({
+        lineOffers: offers.map(o => ({ sandboxId: o.namespace, offerId: o.offerId, quantity: 1 })),
+        locale: 'tr'
+      })
+    });
+    if (res.status === 401) return { reason: 'login', detail: 'session_401' };
+    if (!res.ok) return { reason: 'manual', detail: `session_${res.status}` };
+    const data = await res.json();
+    const url = data?.checkoutUrl ? new URL(data.checkoutUrl, location.origin) : null;
+    // Yalnızca Epic mağazasının kendi ödeme sayfasına gidilir
+    if (!url || url.origin !== location.origin) return { reason: 'manual', detail: 'session_url' };
+    return { url: url.href };
+  } catch (_) {
+    return { reason: 'manual', detail: 'session_error' };
+  }
 }
 
 // Ödeme sayfasında epicClaimInPage'i çalıştırır. Güvenlik doğrulaması çıkarsa sekme öne gelir, kullanıcı 3 dakika beklenir.
-async function runCheckoutInTab(tabId, ids) {
+async function runCheckoutInTab(tabId, ids, extra = {}) {
   const runInPage = async (opts) => {
     // Sayfanın kendi verisini okumak için sayfa dünyasında çalışır
     const [injected] = await chrome.scripting.executeScript({
-      target: { tabId }, world: 'MAIN', func: epicClaimInPage, args: [ids, opts]
+      target: { tabId }, world: 'MAIN', func: epicClaimInPage, args: [ids, { ...extra, ...opts }]
     });
     return injected?.result || { reason: 'manual' };
   };
@@ -657,30 +835,99 @@ async function runCheckoutInTab(tabId, ids) {
     return await runInPage({ resumeOnly: true, doneMs: 180000 });
   } catch (err) {
     console.error('[Alma] Ödeme sayfası hatası:', err);
-    return { reason: 'manual' };
+    return { reason: 'manual', diag: { step: 'inject', error: String(err?.message || err) } };
   }
+}
+
+const epicLegacyCheckoutUrl = (offers) => `${EPIC_PURCHASE_URL}?${offers.map(g => `offers=1-${g.namespace}-${g.offerId}`).join('&')}`;
+
+async function navigateTab(tabId, url) {
+  await chrome.tabs.update(tabId, { url });
+  await new Promise(resolve => setTimeout(resolve, 500));
+  await waitForTabLoad(tabId);
+}
+
+async function execInTab(tabId, func, args) {
+  try {
+    const [injected] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func, args });
+    return injected?.result;
+  } catch (err) {
+    console.warn('[Alma] Sayfa içi işlem hatası:', err);
+    return undefined;
+  }
+}
+
+// Bir ödeme denemesi: önce eski /purchase adresi, sayfa açılmazsa mağazanın yeni oturum akışı
+async function epicCheckout(tabId, offers) {
+  const lite = offers.map(o => ({ offerId: o.offerId, namespace: o.namespace }));
+  const ids = lite.map(o => o.offerId);
+  await navigateTab(tabId, epicLegacyCheckoutUrl(lite));
+  let result = await runCheckoutInTab(tabId, ids, { offers: lite });
+  if (result.reason !== 'nopage') return { ...result, route: 'purchase' };
+
+  // Sekme hâlâ Epic mağazasında: oturum oradan açılır
+  const session = await execInTab(tabId, epicCreateCheckoutInPage, [lite]);
+  if (!session?.url) return { reason: session?.reason || 'manual', diag: { ...result.diag, session: session?.detail }, route: 'session' };
+  await navigateTab(tabId, session.url);
+  result = await runCheckoutInTab(tabId, ids, { offers: lite });
+  return { ...result, reason: result.reason === 'nopage' ? 'manual' : result.reason, route: 'session' };
 }
 
 async function claimEpic(pending) {
   // Listedeki bilgi eski olabilir: Epic'e o an yeniden sorulur, ücretsiz olmayan elenir
   const fresh = await fetchEpicGames();
   if (fresh === null) return { reason: 'blocked' };
-  const freeNow = new Set(fresh.map(g => g.offerId).filter(Boolean));
-  const offers = pending.filter(g => g.offerId && g.namespace && freeNow.has(g.offerId));
+  const freshByUrl = new Map(fresh.filter(g => g?.url).map(g => [g.url, g]));
+  let offers = pending.map(g => freshByUrl.get(g.url)).filter(g => g?.offerId && g.namespace);
   if (offers.length === 0) return { reason: 'nothing' };
 
-  const query = offers.map(g => `offers=1-${g.namespace}-${g.offerId}`).join('&');
-  const ids = offers.map(g => g.offerId);
-  const tab = await chrome.tabs.create({ url: `${EPIC_PURCHASE_URL}?${query}`, active: false });
+  const tab = await chrome.tabs.create({ url: `${EPIC_STORE_ORIGIN}/tr/free-games`, active: false });
   await waitForTabLoad(tab.id);
-  const result = await runCheckoutInTab(tab.id, ids);
+
+  // Arka planda gerçek teklifi bulunamayanlar mağaza sayfasının içinden tekrar aranır
+  if (offers.some(o => o.needsResolve)) {
+    offers = (await execInTab(tab.id, epicResolveOffers, [offers, '', EPIC_COUNTRY])) || offers;
+  }
+
+  let result = await epicCheckout(tab.id, offers);
+
+  // Epic teklifi doğrudan vermiyorsa (ör. kasa teklifi) gerçek teklif katalogda aranıp bir kez daha denenir
+  if (result.reason === 'wrongOffer') {
+    const retry = (await execInTab(tab.id, epicResolveOffers, [
+      offers.map(o => ({ ...o, needsResolve: true, promoOfferId: o.offerId })), '', EPIC_COUNTRY
+    ])) || [];
+    if (retry.length === offers.length && retry.some((o, i) => o.offerId !== offers[i].offerId)) {
+      offers = retry;
+      result = await epicCheckout(tab.id, offers);
+    }
+  }
+
+  // Ne olduğu her seferinde kaydedilir: Epic bir şeyi değiştirirse nerede takıldığı buradan görülür
+  const record = { time: Date.now(), route: result.route, reason: result.reason || null, status: result.status || null, diag: result.diag || null };
+  await chrome.storage.local.set({ epicLastClaim: record });
+  if (result.reason) console.warn('[Alma] Epic tamamlanamadı:', record);
+
+  const urls = offers.map(g => g.url);
+  const owned = Array.isArray(result.owned) && result.owned.length === offers.length ? result.owned : null;
+
+  // Sahiplik biliniyorsa hangi ürünün eklendiği ona göre yazılır
+  if (owned && owned.some(Boolean)) {
+    const got = urls.filter((_, i) => owned[i]);
+    const failed = urls.filter((_, i) => !owned[i]);
+    if (failed.length === 0) await chrome.tabs.remove(tab.id).catch(() => {});
+    else await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+    return result.status === 'already' ? { claimed: [], already: got, failed } : { claimed: got, already: [], failed };
+  }
 
   if (result.reason) {
+    // Teklif hâlâ alınamıyorsa kullanıcı oyunun kendi sayfasından "Al"a basabilsin
+    if (result.reason === 'wrongOffer' && !urls[0].includes('#')) await chrome.tabs.update(tab.id, { url: urls[0] }).catch(() => {});
     await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
-    return { reason: result.reason };
+    const detail = result.diag?.errorCode || result.diag?.session || (result.reason === 'manual' ? result.diag?.step : null);
+    return { reason: result.reason === 'failed' ? 'manual' : result.reason, detail: detail || undefined };
   }
+
   await chrome.tabs.remove(tab.id).catch(() => {});
-  const urls = offers.map(g => g.url);
   // Birden çok üründe hangisinin sahip olunduğu bilinemez; yanlış işaretlememek için kullanıcıya bırakılır
   if (result.status === 'already' && offers.length > 1) return { reason: 'manual' };
   return result.status === 'already' ? { claimed: [], already: urls, failed: [] } : { claimed: urls, already: [], failed: [] };
