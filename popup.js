@@ -32,6 +32,10 @@ const translations = {
     claim_manual: "Epic'te işlem tamamlanamadı. Açılan sekmeden devam et.",
     claim_wrong_offer: "Epic bu oyunu bu yoldan vermiyor. Oyunun sayfası açıldı, oradan \"Al\"a bas.",
     claim_library: "Kütüphaneye ekle",
+    claim_running: "Ekleniyor...",
+    upcoming: "Yakında bedava",
+    scan_error: "{list} yanıt vermedi, önceki liste gösteriliyor.",
+    notify_label: "Yeni içerik gelince masaüstü bildirimi göster",
     claim_library_hint: "Bu kategorideki alınmamış içerikleri hesabına ekler.",
     claim_done: "{n} içerik kütüphaneye eklendi",
     claim_partial: "{ok} eklendi, {fail} eklenemedi",
@@ -79,6 +83,10 @@ const translations = {
     claim_manual: "Couldn't finish on Epic. Continue on the opened tab.",
     claim_wrong_offer: "Epic doesn't hand out this game this way. Its store page is open, press \"Get\" there.",
     claim_library: "Add to library",
+    claim_running: "Adding...",
+    upcoming: "Free soon",
+    scan_error: "{list} didn't respond, showing the previous list.",
+    notify_label: "Show a desktop notification for new content",
     claim_library_hint: "Adds the unclaimed items in this category to your account.",
     claim_done: "{n} items added to library",
     claim_partial: "{ok} added, {fail} failed",
@@ -126,6 +134,10 @@ const translations = {
     claim_manual: "Auf Epic nicht abgeschlossen. Mach im geöffneten Tab weiter.",
     claim_wrong_offer: "Epic gibt dieses Spiel so nicht heraus. Die Spielseite ist offen, klicke dort auf \"Holen\".",
     claim_library: "Zur Bibliothek",
+    claim_running: "Wird hinzugefügt...",
+    upcoming: "Bald kostenlos",
+    scan_error: "{list} antwortet nicht, vorherige Liste wird angezeigt.",
+    notify_label: "Desktop-Benachrichtigung bei neuen Inhalten",
     claim_library_hint: "Fügt die offenen Inhalte dieser Kategorie deinem Konto hinzu.",
     claim_done: "{n} Inhalte hinzugefügt",
     claim_partial: "{ok} hinzugefügt, {fail} fehlgeschlagen",
@@ -148,6 +160,11 @@ const PLATFORM_LABELS = { epic: 'Epic', steam: 'Steam', fab: 'Fab' };
 const CLAIM_FIELD = { epic: 'offerId', steam: 'subId', fab: 'listingId' };
 const WEBHOOK_RE = /^https:\/\/((ptb|canary)\.)?discord(app)?\.com\/api\/(v\d+\/)?webhooks\/\d+\/[\w-]+\/?(\?.*)?$/;
 const MAX_TILT = 14; // derece
+const FALLBACK_ICON = 'icons/icon128.png';
+const CLAIM_RESULT_TTL_MS = 30 * 60000; // popup kapalıyken biten almanın sonucu bu süre içinde gösterilir
+
+// Metindeki {ad} yerlerini doldurur (oyun adındaki "$" gibi karakterler olduğu gibi kalır)
+const fillText = (text, values) => text.replace(/\{(\w+)\}/g, (all, key) => key in values ? String(values[key]) : all);
 
 document.addEventListener('DOMContentLoaded', async () => {
   chrome.action.setBadgeText({ text: '' });
@@ -182,7 +199,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     acceptTermsBtn: $('acceptTermsBtn'),
     claimEpic: $('claimEpic'),
     claimSteam: $('claimSteam'),
-    claimFab: $('claimFab')
+    claimFab: $('claimFab'),
+    upcomingSection: $('upcomingSection'),
+    upcomingGames: $('upcomingGames'),
+    scanWarning: $('scanWarning'),
+    notifyToggle: $('notifyToggle')
   };
 
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -194,10 +215,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   let lastUpdateTs = null;
   let cardRefs = new Map(); // url -> [{ slot, btn }] (arayüzü senkron tutmak için)
   let activeLists = {};     // platform -> aktif oyunlar (kategori düğmeleri için)
+  let scanErrors = [];      // son taramada yanıt vermeyen platformlar
+  const runningClaims = new Set(); // süren alma işlemleri
   const newUrls = new Set(); // bu oturumda "Yeni" etiketi gösterilecekler (dil değişince kaybolmasın)
 
   // 1. Ayarları yükle (tema artık sabit: dark)
-  const stored = await chrome.storage.local.get(['lang', 'discordWebhookUrl', 'claimedGames', 'claimNotes']);
+  const stored = await chrome.storage.local.get(['lang', 'discordWebhookUrl', 'claimedGames', 'claimNotes', 'notifyEnabled']);
   chrome.storage.local.remove('theme');
 
   // "Aldım" işaretleri: 60 günden eski kayıtlar temizlenir
@@ -224,8 +247,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     els.webhookInput.value = stored.discordWebhookUrl;
   }
 
+  els.notifyToggle.checked = Boolean(stored.notifyEnabled)
+    && await chrome.permissions.contains({ permissions: ['notifications'] });
+
   applyTranslations();
   await loadGames();
+  resumeClaims();
 
   // Kütüphanede olanlar arka planda işaretlenir, kartlar kayıt değişince güncellenir
   chrome.runtime.sendMessage({ action: 'syncOwned' }, () => { void chrome.runtime.lastError; });
@@ -289,8 +316,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     for (const key of Object.keys(CLAIM_FIELD)) {
       const btn = claimButton(key);
       const count = claimableCount(key);
-      btn.hidden = count === 0;
-      btn.textContent = `${t.claim_library} (${count})`;
+      const running = runningClaims.has(key);
+      btn.hidden = count === 0 && !running;
+      btn.disabled = running;
+      btn.textContent = running ? t.claim_running : `${t.claim_library} (${count})`;
       btn.title = t.claim_library_hint;
     }
   }
@@ -300,7 +329,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const owned = (res?.claimed?.length || 0) + (res?.already?.length || 0);
     const failed = res?.failed?.length || 0;
     const needsBase = res?.needsBase || [];
-    const fill = (text) => text.replace('{n}', owned).replace('{ok}', owned).replace('{fail}', failed);
+    const fill = (text) => fillText(text, { n: owned, ok: owned, fail: failed });
 
     let text = t.claim_blocked;
     let type = 'error';
@@ -323,8 +352,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       if (needsBase.length > 0) {
         const reason = needsBase.length === 1
-          ? t.claim_needs_base_one.replace('{title}', needsBase[0].title).replace('{base}', needsBase[0].baseName)
-          : t.claim_needs_base_many.replace('{n}', needsBase.length);
+          ? fillText(t.claim_needs_base_one, { title: needsBase[0].title, base: needsBase[0].baseName || '?' })
+          : fillText(t.claim_needs_base_many, { n: needsBase.length });
         text = text ? `${text}. ${reason}` : reason;
         type = 'error';
       }
@@ -335,14 +364,29 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function runClaim(key) {
-    const btn = claimButton(key);
-    btn.disabled = true;
+    runningClaims.add(key);
+    refreshClaimButtons();
     chrome.runtime.sendMessage({ action: 'claimPlatform', platform: key }, (res) => {
       void chrome.runtime.lastError;
-      btn.disabled = false;
+      runningClaims.delete(key);
+      chrome.storage.session.remove(`claimResult_${key}`); // gösterildi
       showClaimResult(res);
       refreshClaimButtons();
     });
+  }
+
+  // Alma sürerken popup kapanmış olabilir: süren işleme bağlanılır, bitmişse sonucu gösterilir
+  async function resumeClaims() {
+    const running = await chrome.runtime.sendMessage({ action: 'runningClaims' }).catch(() => null);
+    (running || []).forEach(runClaim);
+
+    const keys = Object.keys(CLAIM_FIELD).filter(k => !runningClaims.has(k)).map(k => `claimResult_${k}`);
+    const saved = await chrome.storage.session.get(keys);
+    await chrome.storage.session.remove(keys);
+    const latest = Object.values(saved)
+      .filter(s => Date.now() - s.time < CLAIM_RESULT_TTL_MS)
+      .sort((a, b) => b.time - a.time)[0];
+    if (latest) showClaimResult(latest.result);
   }
 
   for (const key of Object.keys(CLAIM_FIELD)) {
@@ -394,7 +438,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const link = slot.querySelector('.card-link');
     slot.classList.toggle('has-note', Boolean(note));
     noteEl.textContent = note ? t.needs_base : '';
-    link.title = note ? `${link.dataset.title} - ${t.needs_base_full.replace('{base}', note.baseName)}` : link.dataset.title;
+    link.title = note ? `${link.dataset.title} - ${fillText(t.needs_base_full, { base: note.baseName || '?' })}` : link.dataset.title;
   }
 
   function syncCards(url) {
@@ -427,14 +471,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // 4. Discord webhook
-  let statusTimer;
+  const statusTimers = new Map(); // her alanın kendi süresi: biri diğerinin kapanmasını iptal etmesin
   function showStatus(target, text, type, ms = 2500) {
     target.textContent = text;
     target.classList.remove('ok', 'error');
     target.classList.add(type);
     target.hidden = false;
-    clearTimeout(statusTimer);
-    statusTimer = setTimeout(() => { target.hidden = true; }, ms);
+    clearTimeout(statusTimers.get(target));
+    statusTimers.set(target, setTimeout(() => { target.hidden = true; }, ms));
   }
   const showWebhookStatus = (key, type) => showStatus(els.saveStatus, translations[currentLang][key], type);
 
@@ -469,6 +513,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       showWebhookStatus(ok ? 'webhook_ok' : 'webhook_fail', ok ? 'ok' : 'error');
       els.testWebhookBtn.disabled = false;
     });
+  });
+
+  // 5. Masaüstü bildirimi: izin yalnızca açılınca istenir. Ayar önce yazılır, çünkü izin penceresi popup'ı kapatabilir.
+  els.notifyToggle.addEventListener('change', async () => {
+    const on = els.notifyToggle.checked;
+    chrome.storage.local.set({ notifyEnabled: on });
+    if (!on) return;
+    const granted = await chrome.permissions.request({ permissions: ['notifications'] }).catch(() => false);
+    if (!granted) {
+      els.notifyToggle.checked = false;
+      chrome.storage.local.set({ notifyEnabled: false });
+    }
   });
 
   // ---------- Veri ----------
@@ -520,11 +576,37 @@ document.addEventListener('DOMContentLoaded', async () => {
     refreshClaimButtons();
   }
 
+  // Bugünse yalnızca saat, değilse gün ve saat
+  function formatTime(ts) {
+    const date = new Date(ts);
+    const isToday = date.toDateString() === new Date().toDateString();
+    return date.toLocaleString(currentLang, {
+      hour: '2-digit', minute: '2-digit',
+      ...(isToday ? {} : { day: 'numeric', month: 'short' })
+    });
+  }
+
   function renderLastUpdate() {
-    if (!lastUpdateTs) return;
     const t = translations[currentLang];
-    const time = new Date(lastUpdateTs).toLocaleTimeString(currentLang, { hour: '2-digit', minute: '2-digit' });
-    els.lastUpdate.textContent = `${t.last_check} ${time}`;
+    els.scanWarning.hidden = scanErrors.length === 0;
+    els.scanWarning.textContent = fillText(t.scan_error, { list: scanErrors.map(k => PLATFORM_LABELS[k]).join(', ') });
+    if (lastUpdateTs) els.lastUpdate.textContent = `${t.last_check} ${formatTime(lastUpdateTs)}`;
+  }
+
+  // Epic'in duyurduğu sıradaki ücretsiz oyunlar (henüz alınamaz, yalnızca bilgi)
+  function renderUpcoming(list) {
+    els.upcomingSection.hidden = list.length === 0;
+    els.upcomingGames.replaceChildren(...list.map((game) => {
+      const row = el('a', 'upcoming-row');
+      row.href = game.url;
+      row.title = game.title;
+      row.addEventListener('click', (e) => {
+        e.preventDefault();
+        chrome.tabs.create({ url: game.url, active: false });
+      });
+      row.append(createImage(game.thumbnail), el('span', 'upcoming-title', game.title), el('span', 'upcoming-date', formatTime(game.startDate)));
+      return row;
+    }));
   }
 
   function renderGames(games) {
@@ -555,12 +637,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     refreshOpenAll();
+    const upcoming = (games.upcoming || []).filter(g => g.startDate > Date.now());
+    renderUpcoming(upcoming);
     els.emptyState.hidden = activeUrls.length !== 0;
 
-    if (games.lastUpdate) {
-      lastUpdateTs = games.lastUpdate;
-      renderLastUpdate();
-    }
+    lastUpdateTs = games.lastUpdate || lastUpdateTs;
+    scanErrors = games.errors || [];
+    renderLastUpdate();
   }
 
   function el(tag, className, text) {
@@ -568,6 +651,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (className) node.className = className;
     if (text !== undefined) node.textContent = text;
     return node;
+  }
+
+  // Kapak görseli; yüklenemezse eklenti ikonu
+  function createImage(src, className) {
+    const img = el('img', className);
+    img.alt = '';
+    img.loading = 'lazy';
+    img.draggable = false;
+    img.addEventListener('error', () => {
+      if (!img.src.endsWith(FALLBACK_ICON)) img.src = FALLBACK_ICON;
+    });
+    img.src = src || FALLBACK_ICON;
+    return img;
   }
 
   function createGameCard(game, key, index) {
@@ -625,16 +721,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     wrapper.style.setProperty('--c', `var(--${key})`);
 
     const card = el('div', 'game-card');
-    const img = el('img', 'game-thumbnail');
-    img.alt = '';
-    img.loading = 'lazy';
-    img.draggable = false;
-    const fallbackIcon = 'icons/icon128.png';
-    img.addEventListener('error', () => {
-      if (!img.src.endsWith(fallbackIcon)) img.src = fallbackIcon;
-    });
-    img.src = game.thumbnail || fallbackIcon;
-    card.appendChild(img);
+    card.appendChild(createImage(game.thumbnail, 'game-thumbnail'));
 
     const badges = el('div', 'badge-container');
     if (newUrls.has(game.url)) badges.appendChild(el('span', 'platform-badge new-badge', t.new_label));

@@ -1,13 +1,17 @@
 {
   "manifest_version": 3,
   "name": "NooXGFree",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Epic Games, Steam ve Fab.com'daki bedava içerikleri takip edin. Developed by NooXRii",
   "author": "NooXRii",
+  "minimum_chrome_version": "111",
   "permissions": [
     "storage",
     "alarms",
     "scripting"
+  ],
+  "optional_permissions": [
+    "notifications"
   ],
   "host_permissions": [
     "https://store.steampowered.com/*",

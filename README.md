@@ -32,14 +32,16 @@ Your support helps keep development going 🚀
 | 🏷️ **Steam Free Deals** | Steam’de ücretsiz / %100 indirimli içerikleri listeler |
 | 🧩 **Fab (Limited-Time Free)** | `fab.com/tr/limited-time-free` sayfasındaki limited içerikleri listeler (Unreal Engine freebies) |
 | ⏳ **Countdown / End Date** | Epic, Steam ve Fab için promosyon bitiş zamanına göre kalan süre |
+| 🔜 **Yakında Bedava** | Epic'in duyurduğu sıradaki ücretsiz oyunları başlangıç zamanıyla gösterir |
 | 🆕 **NEW Highlight** | Popup son açıldığından beri eklenen içerikler kartlarda **Yeni** olarak işaretlenir |
 | 🧮 **Badge Count** | Henüz görmediğin yeni içerik sayısını eklenti badge’i olarak gösterir |
 | 🖼️ **Modern UI + Thumbnails** | Kapak görseli, sade kart tasarımı |
 | 🛒 **Kategori Bazlı Alma** | Epic, Steam ve Fab: tek tıkla kütüphaneye eklenir (mağazada oturum açık olmalı). Epic'te sayfa ücretsiz olduğunu doğrulamazsa hiçbir şeye basılmaz; güvenlik doğrulaması çıkarsa onu sen tamamlarsın. Ana oyunu hesabında olmayan Steam DLC'leri işaretlenir ve nedeni kartta yazar |
 | ✅ **Kütüphane Kontrolü** | Hesabında zaten olan içerikler otomatik işaretlenir ve toplu almaya dahil edilmez |
 | 💬 **Discord Webhook** | Yeni içerikleri Discord kanalına gönderir, başarısız gönderimleri sonraki taramada tekrar dener |
+| 🔔 **Masaüstü Bildirimi** | İsteğe bağlı: ayarlardan açılınca yeni içerik geldiğinde bildirim gösterir, tıklayınca sayfası açılır |
 | 🌍 **Language** | TR/EN/DE arayüz dili |
-| 🔄 **Auto Refresh** | 2 saatte bir otomatik güncelleme + manuel yenileme |
+| 🔄 **Auto Refresh** | 2 saatte bir otomatik güncelleme, promosyon başlangıç/bitiş anlarında ek tarama ve manuel yenileme |
 | 🧷 **Open All** | Tek tıkla tüm listeyi sekmelerde açar |
 
 ---
@@ -73,7 +75,8 @@ Your support helps keep development going 🚀
     - Alma: gerçek teklif katalogdan doğrulanır (tatil "gizemli oyun" kasası gibi doğrudan alınamayan kayıtlar dahil); önce `/purchase`, açılmazsa mağazanın yeni `/checkout` oturum akışı denenir. Sonuç ekran metninden değil, ödeme sunucusunun yanıtından ve Epic'teki sahiplikten okunur. Takılırsa nedeni popup'ta ve `epicLastClaim` kaydında görünür.
   - Steam: Store arama + appdetails
   - Fab: `limited-time-free` sayfasındaki gömülü JSON (site değişirse güncelleme gerekebilir)
-- **Update interval**: 2 hours (Chrome alarms)
+- **Update interval**: 2 hours + promosyon değişim anları (Chrome alarms)
+- **Minimum version**: Chrome / Edge / Brave 111
 - **Storage**: `chrome.storage.local`
 
 ---

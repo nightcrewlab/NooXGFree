@@ -19,7 +19,7 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'checkGames') fetchFreeGames();
+  if (alarm.name === 'checkGames' || alarm.name === 'rollover') fetchFreeGames();
 });
 
 // Alarmlar tarayıcı yeniden başlayınca silinebilir; yoksa yeniden oluştur
@@ -30,10 +30,23 @@ function ensureAlarm() {
 }
 ensureAlarm();
 
+// Tarayıcı, 30 saniye boyunca eklenti API'si çağrılmazsa service worker'ı durdurur. Uzun işler (tarama, alma,
+// captcha beklemesi) popup kapansa da bitsin diye iş sürerken düzenli olarak hafif bir çağrı yapılır.
+let keepAliveJobs = 0;
+let keepAliveTimer = null;
+async function withKeepAlive(job) {
+  if (keepAliveJobs++ === 0) keepAliveTimer = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
+  try {
+    return await job();
+  } finally {
+    if (--keepAliveJobs === 0) clearInterval(keepAliveTimer);
+  }
+}
+
 // Aynı anda tek tarama: kurulum + popup aynı anda tetiklerse Discord'a çift mesaj gitmesin
 let scanPromise = null;
 function fetchFreeGames() {
-  if (!scanPromise) scanPromise = runScan().finally(() => { scanPromise = null; });
+  if (!scanPromise) scanPromise = withKeepAlive(runScan).finally(() => { scanPromise = null; });
   return scanPromise;
 }
 
@@ -50,67 +63,75 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
 
 const isStillActive = (g) => typeof g?.endDate !== 'number' || g.endDate > Date.now();
 
+const PLATFORMS = ['epic', 'steam', 'fab'];
+const allOf = (games) => PLATFORMS.flatMap(k => games?.[k] || []).filter(g => g?.url);
+
+// Bu süre boyunca listede hiç görünmeyen oyun tekrar bedava olursa yeniden "yeni" sayılır
+const SEEN_TTL_MS = 14 * 86400000;
+
 async function runScan() {
   try {
-    const prev = await chrome.storage.local.get(['games', 'seenUrls', 'pendingDiscord']);
-    const prevGames = prev?.games || {};
-    const prevList = [...(prevGames.epic || []), ...(prevGames.steam || []), ...(prevGames.fab || [])];
-    const prevUrls = new Set(prevList.map(g => g?.url).filter(Boolean));
-    // Popup açılana kadar "Yeni" etiketi korunur; yoksa bir sonraki taramada kullanıcı görmeden kaybolur
-    const unseenUrls = new Set(prevList.filter(g => g?.isNew).map(g => g.url));
-    // Kalıcı "görülmüş" listesi: bir platform geçici olarak hata verirse aynı oyunlar tekrar "yeni" sayılıp Discord'a tekrar gitmesin
-    const seenUrls = new Set([...(prev?.seenUrls || []), ...prevUrls]);
-
-    const [epicGames, steamGames, fabGames] = await Promise.all([
-      fetchEpicGames(),
-      fetchSteamGames(),
+    const before = await chrome.storage.local.get(['games']);
+    const [epic, steamGames, fabGames] = await Promise.all([
+      fetchEpic(),
+      fetchSteamGames(before.games?.steam || []),
       fetchFabLimitedTimeFree()
     ]);
+    const fetched = { epic: epic && epic.games, steam: steamGames, fab: fabGames };
 
-    // Sadece bu taramada başarıyla çekilen ve daha önce görülmemiş oyunlar
-    const newlyFoundGames = [epicGames, steamGames, fabGames]
-      .flatMap(list => list === null ? [] : list.filter(g => !seenUrls.has(g.url)));
+    // Kayıtlar istekler bittikten sonra okunur: tarama sürerken popup açıldıysa "Yeni" etiketleri geri gelmesin
+    const prev = await chrome.storage.local.get(['games', 'seenAt', 'seenUrls', 'pendingDiscord', 'discordWebhookUrl', 'notifyEnabled', 'lang']);
+    const prevGames = prev.games || {};
+    const now = Date.now();
+
+    // Kalıcı "görülmüş" kaydı (url -> listede son görüldüğü an): bir platform geçici olarak hata verirse
+    // aynı oyunlar tekrar "yeni" sayılıp Discord'a tekrar gitmesin. seenUrls: eski sürümün listesi.
+    const seenAt = {};
+    (prev.seenUrls || []).forEach(url => { seenAt[url] = now; });
+    for (const [url, ts] of Object.entries(prev.seenAt || {})) {
+      if (now - ts < SEEN_TTL_MS) seenAt[url] = ts;
+    }
+    allOf(prevGames).forEach(g => { seenAt[g.url] = now; });
+
+    // Popup açılana kadar "Yeni" etiketi korunur; yoksa bir sonraki taramada kullanıcı görmeden kaybolur
+    const unseenUrls = new Set(allOf(prevGames).filter(g => g.isNew).map(g => g.url));
 
     // null = o platformun çekimi başarısız oldu → eski veriyi koru (listeyi boşaltma)
-    const markNew = (list) => list.map(g => ({ ...g, isNew: !seenUrls.has(g.url) || unseenUrls.has(g.url) }));
-    const epicMarked = epicGames === null ? (prevGames.epic || []) : markNew(epicGames);
-    const steamMarked = steamGames === null ? (prevGames.steam || []) : markNew(steamGames);
-    const fabMarked = fabGames === null ? (prevGames.fab || []) : markNew(fabGames);
+    const errors = PLATFORMS.filter(k => fetched[k] === null);
+    const newlyFoundGames = PLATFORMS.flatMap(k => fetched[k] || []).filter(g => !seenAt[g.url]);
+    const allGames = {
+      upcoming: epic ? epic.upcoming : (prevGames.upcoming || []),
+      errors,
+      lastUpdate: errors.length < PLATFORMS.length ? now : (prevGames.lastUpdate || null)
+    };
+    for (const k of PLATFORMS) {
+      allGames[k] = fetched[k] === null
+        ? (prevGames[k] || [])
+        : fetched[k].map(g => ({ ...g, isNew: !seenAt[g.url] || unseenUrls.has(g.url) }));
+    }
+    allOf(allGames).forEach(g => { seenAt[g.url] = now; });
 
-    const allGames = { epic: epicMarked, steam: steamMarked, fab: fabMarked, lastUpdate: Date.now() };
+    // Önceki taramada gönderilemeyenler + yeni oyunlar
+    const newUrls = new Set(newlyFoundGames.map(g => g.url));
+    const toSend = prev.discordWebhookUrl
+      ? [...(prev.pendingDiscord || []).filter(g => isStillActive(g) && !newUrls.has(g.url)), ...newlyFoundGames]
+      : [];
 
-    [...epicMarked, ...steamMarked, ...fabMarked].forEach(g => { if (g?.url) seenUrls.add(g.url); });
-    await chrome.storage.local.set({ games: allGames, seenUrls: Array.from(seenUrls).slice(-300) });
+    // Gönderilecekler oyunlarla birlikte yazılır: gönderim yarıda kesilirse sonraki tarama tamamlar
+    await chrome.storage.local.set({ games: allGames, seenAt, pendingDiscord: toSend });
+    await chrome.storage.local.remove('seenUrls');
+    scheduleRollover(allGames);
 
     console.log(`[SİSTEM] Tarama bitti. ${newlyFoundGames.length} adet yeni oyun bulundu.`);
 
-    // Önceki taramada gönderilemeyenler + yeni oyunlar
-    const pendingUrls = new Set(newlyFoundGames.map(g => g.url));
-    const toSend = [
-      ...(prev?.pendingDiscord || []).filter(g => isStillActive(g) && !pendingUrls.has(g.url)),
-      ...newlyFoundGames
-    ];
-
-    // Eğer cidden yeni oyun varsa Discord'a yolla
     if (toSend.length > 0) {
-        const data = await chrome.storage.local.get(['discordWebhookUrl']);
-        if (data.discordWebhookUrl) {
-            console.log("[SİSTEM] Webhook bulundu, Discord'a gönderim başlatılıyor...");
-            // Gönderilemeyenler saklanır, bir sonraki taramada tekrar denenir
-            const failed = await sendToDiscord(data.discordWebhookUrl, toSend);
-            await chrome.storage.local.set({ pendingDiscord: failed });
-        } else {
-            console.warn("[UYARI] Yeni oyun var ama Webhook URL'si kaydedilmemiş!");
-            await chrome.storage.local.set({ pendingDiscord: [] });
-        }
+      const failed = await sendToDiscord(prev.discordWebhookUrl, toSend);
+      await chrome.storage.local.set({ pendingDiscord: failed });
     }
 
     await syncOwned();
-
-    // Rozet, popup açılana kadar görülmemiş oyunların toplamını gösterir
-    const unseenCount = [...epicMarked, ...steamMarked, ...fabMarked].filter(g => g.isNew).length;
-    chrome.action.setBadgeText({ text: unseenCount > 0 ? unseenCount.toString() : '' });
-    chrome.action.setBadgeBackgroundColor({ color: '#00D964' });
+    await updateBadge();
+    if (prev.notifyEnabled) await notifyNewGames(newlyFoundGames, prev.lang);
 
     return allGames;
   } catch (err) {
@@ -118,88 +139,142 @@ async function runScan() {
   }
 }
 
-async function fetchEpicGames() {
+// Rozet: popup açılana kadar görülmemiş, süresi dolmamış ve kütüphanede olmayan oyunların sayısı
+async function updateBadge() {
+  const { games, claimedGames } = await chrome.storage.local.get(['games', 'claimedGames']);
+  const count = allOf(games).filter(g => g.isNew && isStillActive(g) && !claimedGames?.[g.url]).length;
+  chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' });
+  chrome.action.setBadgeBackgroundColor({ color: '#00D964' });
+}
+
+// 2 saatlik taramayı beklemeden, bir promosyonun başladığı/bittiği andan hemen sonra tarar
+function scheduleRollover(games) {
+  const now = Date.now();
+  const starts = (games.upcoming || []).map(g => g.startDate);
+  const changes = [...starts, ...allOf(games).map(g => g.endDate)]
+    .filter(ts => typeof ts === 'number' && ts > now)
+    .map(ts => ts + 2 * 60000);
+  // Başlamış olması gereken oyun hâlâ gelmediyse (Epic listeyi geç güncelleyebilir) kısa aralıkla yeniden bakılır
+  if (starts.some(ts => ts <= now && now - ts < 30 * 60000)) changes.push(now + 5 * 60000);
+  if (changes.length > 0) chrome.alarms.create('rollover', { when: Math.min(...changes) });
+}
+
+// ---------- Masaüstü bildirimi (isteğe bağlı, izin ayarlardan verilir) ----------
+
+const NOTIFY_TITLE = { tr: 'Yeni bedava içerik', en: 'New free content', de: 'Neuer Gratis-Inhalt' };
+
+async function notifyNewGames(games, lang) {
+  if (!chrome.notifications || games.length === 0) return;
+  const { claimedGames } = await chrome.storage.local.get(['claimedGames']);
+  // Kimlik olarak adres kullanılır: tıklanınca o sayfa açılır
+  for (const game of games.filter(g => !claimedGames?.[g.url]).slice(0, 5)) {
+    chrome.notifications.create(game.url, {
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+      title: `${NOTIFY_TITLE[lang] || NOTIFY_TITLE.tr} - ${game.platform}`,
+      message: game.title || game.url
+    }, () => { void chrome.runtime.lastError; });
+  }
+}
+
+function openNotifiedGame(url) {
+  chrome.notifications.clear(url);
+  if (/^https:\/\//.test(url)) chrome.tabs.create({ url });
+}
+
+// İzin sonradan verilebildiği için hem başlangıçta hem izin gelince bağlanır
+function bindNotifications() {
+  if (chrome.notifications && !chrome.notifications.onClicked.hasListener(openNotifiedGame)) {
+    chrome.notifications.onClicked.addListener(openNotifiedGame);
+  }
+}
+bindNotifications();
+chrome.permissions.onAdded.addListener(bindNotifications);
+
+// ---------- Epic ----------
+
+const toTimestamp = (value) => {
+  const ts = value ? new Date(value).getTime() : NaN;
+  return Number.isFinite(ts) ? ts : null;
+};
+
+// Promosyon listesinden ücretsiz (%0 ödenen) olanlar
+const epicFreeOffers = (groups) => (groups || [])
+  .flatMap(group => group?.promotionalOffers || [])
+  .filter(o => (o?.discountSetting?.discountPercentage ?? 0) === 0);
+
+function parseEpicGame(game) {
+  const title = game.title || '';
+
+  // 1. DOĞRU RESMİ BULMA (Dikey resim öncelikli)
+  const images = game.keyImages || [];
+  const imgTypes = ['OfferImageTall', 'Thumbnail', 'OfferImageWide', 'DieselStoreFrontWide', 'VaultClosed'];
+  const imgUrl = imgTypes.map(type => images.find(i => i.type === type)?.url).find(Boolean) || images[0]?.url || '';
+
+  // 2. DOĞRU OYUN LİNKİNİ (SLUG) BULMA
+  const customSlug = game.customAttributes?.find(attr => attr.key === 'com.epicgames.app.productSlug')?.value || null;
+  // offerMappings önce: eklentilerde catalogNs ana oyunun sayfasını gösterir
+  const slug = game.offerMappings?.[0]?.pageSlug || game.catalogNs?.mappings?.[0]?.pageSlug || game.productSlug || customSlug || game.urlSlug;
+  const isMystery = !slug || slug === '[]' || slug.includes('mysterygame') || title.includes('Mystery Game');
+  // Sayfası bilinmeyen oyunlar birbirine karışmasın diye adrese teklif kimliği eklenir
+  const url = isMystery
+    ? `https://store.epicgames.com/tr/free-games#${game.id}`
+    : `https://store.epicgames.com/tr/${game.offerType === 'BUNDLE' ? 'bundles' : 'p'}/${slug.replace('/home', '')}`;
+
+  // Tatil "gizemli oyun" kasası gibi kayıtlarda teklif oyunun kendisi değil, doğrudan alınamayan ortak bir tekliftir.
+  // Bunların gerçek teklifi katalogda aranır (epicResolveOffers).
+  const isVault = game.offerType === 'OTHERS'
+    || (game.categories || []).some(c => c?.path === 'freegames/vaulted')
+    || /mystery/i.test(game.urlSlug || '');
+  const productSlug = customSlug || game.productSlug || null;
+
+  return {
+    // 3. İSİM DÜZELTMESİ
+    title: !title || title === '[]' || title.includes('Mystery Game') ? 'Gizemli Oyun (Kasa)' : title,
+    url,
+    thumbnail: imgUrl,
+    platform: 'Epic Games',
+    // Toplu ödeme sayfası için (gizemli oyunların gerçek teklifi henüz yok)
+    ...(isMystery ? {} : {
+      offerId: game.id,
+      namespace: game.namespace,
+      searchTitle: title,
+      productSlug: productSlug && productSlug !== '[]' ? productSlug.replace('/home', '') : null,
+      ...(isVault ? { needsResolve: true, promoOfferId: game.id } : {})
+    })
+  };
+}
+
+// Şu an bedava olanlar (games) ve duyurulmuş sıradakiler (upcoming). Çekilemezse null.
+async function fetchEpic() {
   try {
     const res = await fetchWithTimeout(EPIC_FREE_GAMES_URL);
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    const json = await res.json();
-    
+    const elements = (await res.json()).data?.Catalog?.searchStore?.elements;
+    if (!Array.isArray(elements)) throw new Error('beklenmeyen yanıt');
+
+    const now = Date.now();
     const games = [];
-    const elements = json.data?.Catalog?.searchStore?.elements || [];
-    
-    elements.forEach(game => {
-      // Aktif promosyon var mı kontrolü
-      const activePromo = game.promotions?.promotionalOffers?.[0]?.promotionalOffers?.[0];
-      const isFree = game.price?.totalPrice?.discountPrice === 0;
-
-      if (activePromo && isFree) {
-        
-        // 1. DOĞRU RESMİ BULMA (Dikey resim öncelikli)
-        const imgTypes = ['OfferImageTall', 'Thumbnail', 'OfferImageWide', 'DieselStoreFrontWide', 'VaultClosed'];
-        let imgUrl = '';
-        for (let type of imgTypes) {
-            let imgObj = game.keyImages?.find(i => i.type === type);
-            if (imgObj && imgObj.url) {
-                imgUrl = imgObj.url;
-                break;
-            }
-        }
-        
-        if (!imgUrl && game.keyImages?.length > 0) {
-            imgUrl = game.keyImages[0].url;
-        }
-
-        // 2. DOĞRU OYUN LİNKİNİ (SLUG) BULMA
-        let customSlugObj = game.customAttributes?.find(attr => attr.key === "com.epicgames.app.productSlug");
-        let customSlug = customSlugObj ? customSlugObj.value : null;
-        
-        // offerMappings önce: eklentilerde catalogNs ana oyunun sayfasını gösterir
-        let slug = game.offerMappings?.[0]?.pageSlug || game.catalogNs?.mappings?.[0]?.pageSlug || game.productSlug || customSlug || game.urlSlug;
-        // Sayfası bilinmeyen oyunlar birbirine karışmasın diye adrese teklif kimliği eklenir
-        let gameUrl = `https://store.epicgames.com/tr/free-games#${game.id}`;
-        const isMystery = !slug || slug === "[]" || slug.includes("mysterygame") || game.title.includes("Mystery Game");
-
-        if (!isMystery) {
-            slug = slug.replace("/home", "");
-            const pathType = game.offerType === 'BUNDLE' ? 'bundles' : 'p';
-            gameUrl = `https://store.epicgames.com/tr/${pathType}/${slug}`;
-        }
-
-        // 3. İSİM DÜZELTMESİ
-        let displayTitle = game.title;
-        if (displayTitle.includes("Mystery Game") || displayTitle === "[]") {
-            displayTitle = "Gizemli Oyun (Kasa)";
-        }
-
-        // Tatil "gizemli oyun" kasası gibi kayıtlarda teklif oyunun kendisi değil, doğrudan alınamayan ortak bir tekliftir.
-        // Bunların gerçek teklifi katalogda aranır (epicResolveOffers).
-        const isVault = game.offerType === 'OTHERS'
-          || (game.categories || []).some(c => c?.path === 'freegames/vaulted')
-          || /mystery/i.test(game.urlSlug || '');
-        const productSlug = customSlug || game.productSlug || null;
-
-        // Listeye Eklerken HEM image HEM thumbnail olarak gönderiyoruz
-        games.push({
-          title: displayTitle,
-          url: gameUrl,
-          image: imgUrl,           // Güvenlik amaçlı
-          thumbnail: imgUrl,       // Arayüzünün asıl okuduğu anahtar
-          endDate: new Date(activePromo.endDate).getTime(),
-          platform: 'Epic Games',
-          // Toplu ödeme sayfası için (gizemli oyunların gerçek teklifi henüz yok)
-          ...(isMystery ? {} : {
-            offerId: game.id,
-            namespace: game.namespace,
-            searchTitle: game.title,
-            productSlug: productSlug && productSlug !== '[]' ? productSlug.replace('/home', '') : null,
-            ...(isVault ? { needsResolve: true, promoOfferId: game.id } : {})
-          })
-        });
+    const upcoming = [];
+    for (const game of elements) {
+      const active = epicFreeOffers(game.promotions?.promotionalOffers)[0];
+      if (active && game.price?.totalPrice?.discountPrice === 0) {
+        games.push({ ...parseEpicGame(game), endDate: toTimestamp(active.endDate) });
+        continue;
       }
-    });
+      const next = epicFreeOffers(game.promotions?.upcomingPromotionalOffers)
+        .map(o => ({ startDate: toTimestamp(o.startDate), endDate: toTimestamp(o.endDate) }))
+        .filter(o => o.startDate && (!o.endDate || o.endDate > now))
+        .sort((a, b) => a.startDate - b.startDate)[0];
+      if (next) {
+        const { title, url, thumbnail, platform } = parseEpicGame(game);
+        upcoming.push({ title, url, thumbnail, platform, ...next });
+      }
+    }
+    upcoming.sort((a, b) => a.startDate - b.startDate);
 
     // Bulunamazsa kayıt olduğu gibi kalır; alma sırasında mağaza sayfasının içinden tekrar denenir
-    return await epicResolveOffers(games, EPIC_STORE_ORIGIN, EPIC_COUNTRY).catch(() => games);
+    return { games: await epicResolveOffers(games, EPIC_STORE_ORIGIN, EPIC_COUNTRY).catch(() => games), upcoming };
   } catch (error) {
     console.error("Epic Games verisi çekilirken hata oluştu:", error);
     return null;
@@ -220,6 +295,7 @@ async function epicResolveOffers(games, base, country) {
       const res = await fetch(`${base}/graphql`, {
         method: 'POST',
         credentials: 'include',
+        signal: AbortSignal.timeout(15000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query, variables: { keywords: game.searchTitle, country, locale: 'tr' } })
       });
@@ -240,7 +316,37 @@ async function epicResolveOffers(games, base, country) {
   return out;
 }
 
-async function fetchSteamGames() {
+// Tek bir Steam uygulamasını okur. "Ücretsiz sahip ol" promosyonu değilse null döner, okunamazsa hata fırlatır.
+async function fetchSteamApp(appId) {
+  const res = await fetchWithTimeout(`https://store.steampowered.com/api/appdetails?appids=${appId}&l=turkish`);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  // İstek sınırı aşılınca Steam 200 ile "null" döndürebilir
+  const entry = (await res.json())?.[appId];
+  if (!entry) throw new Error('boş yanıt');
+  if (!entry.success) return null;
+
+  const g = entry.data;
+  // Ücretsiz lisans paketi + %100 indirim (F2P oyunlar elenir)
+  const freeSub = (g.package_groups || []).flatMap(pg => pg.subs || []).find(s => s.is_free_license);
+  if (!freeSub || g.price_overview?.discount_percent !== 100) return null;
+
+  // Bitiş tarihi okunamasa da oyun listelenir
+  const endDate = await fetchWithTimeout(`https://store.steampowered.com/app/${appId}/?l=turkish`)
+    .then(r => r.text()).then(parseSteamEndDateFromHtml).catch(() => null);
+
+  return {
+    title: g.name,
+    thumbnail: g.header_image,
+    url: `https://store.steampowered.com/app/${appId}`,
+    endDate,
+    platform: 'Steam',
+    subId: freeSub.packageid,
+    // DLC ise: ana oyun olmadan alınamaz
+    ...(g.fullgame?.appid ? { baseAppId: Number(g.fullgame.appid), baseName: g.fullgame.name } : {})
+  };
+}
+
+async function fetchSteamGames(prevSteam = []) {
   try {
     const res = await fetchWithTimeout(STEAM_SPECIALS_URL, {
       headers: {
@@ -250,36 +356,26 @@ async function fetchSteamGames() {
     });
     if (!res.ok) return null;
     const html = await res.text();
+    // Arama sayfası yerine engel/bakım sayfası geldiyse liste boşaltılmaz
+    if (!html.includes('id="search_results')) return null;
+    const appIds = [...new Set([...html.matchAll(/data-ds-appid="(\d+)"/g)].map(m => m[1]))].slice(0, 30);
+
     const freeGames = [];
-    const appIds = [...new Set(html.match(/data-ds-appid="(\d+)"/g)?.map(m => m.match(/\d+/)[0]) || [])].slice(0, 15);
-
-    for (const appId of appIds) {
-      try {
-        const dRes = await fetchWithTimeout(`https://store.steampowered.com/api/appdetails?appids=${appId}&l=turkish`);
-        const dData = await dRes.json();
-        if (dData[appId] && dData[appId].success) {
-          const g = dData[appId].data;
-          // Yalnızca "ücretsiz sahip ol" promosyonları: ücretsiz lisans paketi + %100 indirim (F2P oyunlar elenir)
-          const freeSub = (g.package_groups || []).flatMap(pg => pg.subs || []).find(s => s.is_free_license);
-          if (freeSub && g.price_overview?.discount_percent === 100) {
-            const sRes = await fetchWithTimeout(`https://store.steampowered.com/app/${appId}/?l=turkish`);
-            const sHtml = await sRes.text();
-            const endTs = parseSteamEndDateFromHtml(sHtml);
-
-            freeGames.push({
-              title: g.name,
-              thumbnail: g.header_image,
-              url: `https://store.steampowered.com/app/${appId}`,
-              endDate: endTs,
-              platform: 'Steam',
-              subId: freeSub.packageid,
-              // DLC ise: ana oyun olmadan alınamaz
-              ...(g.fullgame?.appid ? { baseAppId: Number(g.fullgame.appid), baseName: g.fullgame.name } : {})
-            });
-          }
+    let errorCount = 0;
+    for (let i = 0; i < appIds.length; i += 5) {
+      const batch = await Promise.all(appIds.slice(i, i + 5).map(async (appId) => {
+        try {
+          return await fetchSteamApp(appId);
+        } catch (e) {
+          console.warn('[Steam API] appId doğrulama hatası', appId, e);
+          errorCount++;
+          // Geçici hata yüzünden listedeki oyun kaybolmasın: son bilinen kayıt korunur
+          return prevSteam.find(g => g.url === `https://store.steampowered.com/app/${appId}` && isStillActive(g)) || null;
         }
-      } catch (e) { console.warn('[Steam API] appId doğrulama hatası', e); }
+      }));
+      freeGames.push(...batch.filter(Boolean));
     }
+    if (errorCount > 0 && errorCount === appIds.length) return null;
 
     // İsim bazlı dedupe
     const seen = new Set();
@@ -667,6 +763,7 @@ async function epicClaimInPage(expectedOfferIds, opts) {
       return await Promise.all(offers.map(async (o) => {
         const res = await fetch('/graphql', {
           method: 'POST',
+          signal: AbortSignal.timeout(10000),
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query, variables: { namespace: o.namespace, offerId: o.offerId } })
         });
@@ -801,6 +898,7 @@ async function epicCreateCheckoutInPage(offers) {
   try {
     const res = await fetch('/proxy/api/purchase/session', {
       method: 'POST',
+      signal: AbortSignal.timeout(20000),
       headers: { 'content-type': 'application/json', 'X-CSRF-Token': csrf },
       body: JSON.stringify({
         lineOffers: offers.map(o => ({ sandboxId: o.namespace, offerId: o.offerId, quantity: 1 })),
@@ -875,9 +973,9 @@ async function epicCheckout(tabId, offers) {
 
 async function claimEpic(pending) {
   // Listedeki bilgi eski olabilir: Epic'e o an yeniden sorulur, ücretsiz olmayan elenir
-  const fresh = await fetchEpicGames();
+  const fresh = await fetchEpic();
   if (fresh === null) return { reason: 'blocked' };
-  const freshByUrl = new Map(fresh.filter(g => g?.url).map(g => [g.url, g]));
+  const freshByUrl = new Map(fresh.games.filter(g => g?.url).map(g => [g.url, g]));
   let offers = pending.map(g => freshByUrl.get(g.url)).filter(g => g?.offerId && g.namespace);
   if (offers.length === 0) return { reason: 'nothing' };
 
@@ -908,7 +1006,12 @@ async function claimEpic(pending) {
   if (result.reason) console.warn('[Alma] Epic tamamlanamadı:', record);
 
   const urls = offers.map(g => g.url);
-  const owned = Array.isArray(result.owned) && result.owned.length === offers.length ? result.owned : null;
+  let owned = Array.isArray(result.owned) && result.owned.length === offers.length ? result.owned : null;
+  // Sayfa sonucu bildiremeden değiştiyse (ör. doğrulamadan sonra yönlendirme) Epic'e arka plandan sorulur
+  if (!owned && result.reason) {
+    const ownedGames = await findOwnedEpic(offers).catch(() => []);
+    if (ownedGames.length > 0) owned = offers.map(o => ownedGames.includes(o));
+  }
 
   // Sahiplik biliniyorsa hangi ürünün eklendiği ona göre yazılır
   if (owned && owned.some(Boolean)) {
@@ -939,7 +1042,8 @@ async function fabAcceptTermsInPage() {
   if (!meRes.ok) return { reason: 'blocked' };
   const me = await meRes.json();
   if (me.isAnonymous) return { reason: 'login' };
-  if (me.hasAcceptedBuyerTos === 'accepted') return { ok: true };
+  const accepted = (tos) => tos === true || (typeof tos === 'string' && /^accepted/i.test(tos));
+  if (accepted(me.hasAcceptedBuyerTos)) return { ok: true };
 
   const readCsrf = () => document.cookie.match(/(?:^|;\s*)fab_csrftoken=([^;]+)/)?.[1];
   if (!readCsrf()) await fetch('/i/csrf').catch(() => {});
@@ -960,7 +1064,7 @@ async function fabAcceptTermsInPage() {
   });
 
   const after = await (await fetch('/i/users/me')).json();
-  return after.hasAcceptedBuyerTos === 'accepted' ? { ok: true } : { reason: 'blocked' };
+  return accepted(after.hasAcceptedBuyerTos) ? { ok: true } : { reason: 'blocked' };
 }
 
 function waitForTabLoad(tabId, timeoutMs = 30000) {
@@ -1035,27 +1139,35 @@ async function claimFab(pending) {
   if (prep.reason) return keepTab(prep.reason);
 
   const result = { claimed: prep.claimed, already: prep.already, failed: prep.failed };
-  for (const item of prep.checkout) {
+  for (const [index, item] of prep.checkout.entries()) {
     await chrome.tabs.update(tab.id, { url: fabCheckoutUrl(item.offerId) });
     await new Promise(resolve => setTimeout(resolve, 500));
     await waitForTabLoad(tab.id);
     const outcome = await runCheckoutInTab(tab.id, [item.offerId]);
 
-    // Ödeme sayfasının sonuç metnine güvenmek yerine Fab'a sorulur
+    // Ödeme sayfasının sonuç metnine güvenmek yerine Fab'a sorulur. Sipariş kabul edildiyse kaydın Fab'a
+    // yansıması birkaç saniye sürebilir, o yüzden birkaç kez bakılır.
     const owned = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: async (id) => {
+      func: async (id, tries) => {
         if (location.hostname !== 'www.fab.com') return false;
-        const res = await fetch(`/i/users/me/listings-states/${id}`);
-        return res.ok && (await res.json()).acquired === true;
+        for (let i = 0; i < tries; i++) {
+          if (i > 0) await new Promise(resolve => setTimeout(resolve, 1500));
+          const res = await fetch(`/i/users/me/listings-states/${id}`);
+          if (res.ok && (await res.json()).acquired === true) return true;
+        }
+        return false;
       },
-      args: [item.listingId]
+      args: [item.listingId, outcome.status ? 5 : 1]
     }).then(([r]) => r?.result === true).catch(() => false);
     if (owned) { (outcome.status === 'already' ? result.already : result.claimed).push(item.url); continue; }
     // Kullanıcı gereken durumda (giriş, doğrulama, güvenlik) kalanlar denenmez, sekme açık kalır
     if (['login', 'captcha', 'unsafe', 'limit'].includes(outcome.reason)) {
       await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
-      return result.claimed.length + result.already.length > 0 ? { ...result, failed: [...result.failed, item.url] } : { reason: outcome.reason };
+      const remaining = prep.checkout.slice(index).map(i => i.url);
+      return result.claimed.length + result.already.length > 0
+        ? { ...result, failed: [...result.failed, ...remaining], detail: outcome.reason }
+        : { reason: outcome.reason };
     }
     result.failed.push(item.url);
   }
@@ -1065,7 +1177,27 @@ async function claimFab(pending) {
   return result;
 }
 
-async function claimPlatform(platform) {
+// Aynı mağaza için aynı anda tek alma işlemi: popup kapanıp açılırsa yeni işlem başlamaz, sürene bağlanılır.
+// Sonuç, popup kapalıyken biterse sonraki açılışta gösterilmek üzere saklanır.
+const claimJobs = new Map();
+function claimPlatform(platform) {
+  if (!claimJobs.has(platform)) {
+    const job = withKeepAlive(() => runClaimJob(platform))
+      .catch((err) => {
+        console.error('[Alma] Hata:', err);
+        return { reason: 'blocked' };
+      })
+      .then(async (result) => {
+        await chrome.storage.session.set({ [`claimResult_${platform}`]: { result, time: Date.now() } });
+        return result;
+      })
+      .finally(() => claimJobs.delete(platform));
+    claimJobs.set(platform, job);
+  }
+  return claimJobs.get(platform);
+}
+
+async function runClaimJob(platform) {
   // Kütüphanede olanlar önce işaretlenir, böylece alınacaklara girmez
   await syncOwned();
 
@@ -1101,10 +1233,20 @@ async function claimPlatform(platform) {
   return result;
 }
 
+// Discord, boşluk gibi kaçışsız karakter içeren görsel adresinde tüm mesajı reddeder
+function safeImageUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return /^https?:$/.test(parsed.protocol) ? parsed.href : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 // Discord'a tek POST; 429 (rate limit) gelirse bir kez bekleyip tekrar dener. Başarılıysa true döner.
 async function postToDiscord(webhookUrl, payload) {
     for (let attempt = 0; attempt < 2; attempt++) {
-        const res = await fetch(webhookUrl, {
+        const res = await fetchWithTimeout(webhookUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -1127,7 +1269,7 @@ async function postToDiscord(webhookUrl, payload) {
     return false;
 }
 
-// DİSCORD WEBHOOK: Platformlara Göre Gruplayarak Şık Mesaj Gönderir (hepsi başarılıysa true döner)
+// DİSCORD WEBHOOK: Platformlara Göre Gruplayarak Şık Mesaj Gönderir
 // Gönderilemeyen oyunların listesini döner (boş liste = hepsi gitti)
 async function sendToDiscord(webhookUrl, games) {
     if (!webhookUrl || !games || games.length === 0) return games || [];
@@ -1165,13 +1307,14 @@ async function sendToDiscord(webhookUrl, games) {
                 desc += `\n> ⏳ **Bitiş:** ${game.endDate}`;
             }
 
+            const image = safeImageUrl(game.thumbnail);
             return {
-                title: `${platformEmoji} ${game.title}`,
+                title: `${platformEmoji} ${game.title}`.slice(0, 256),
                 url: game.url,
                 description: desc,
                 color: embedColor,
                 // Boş image.url Discord'un tüm isteği 400 ile reddetmesine yol açar; sadece varsa ekle
-                ...(game.thumbnail ? { image: { url: game.thumbnail } } : {}),
+                ...(image ? { image: { url: image } } : {}),
                 footer: { text: "NooXGFree Otomasyonu" }
             };
         });
@@ -1213,27 +1356,22 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'claimPlatform') {
-    claimPlatform(request.platform)
-      .then(sendResponse)
-      .catch((err) => {
-        console.error('[Alma] Hata:', err);
-        sendResponse({ reason: 'blocked' });
-      });
+    claimPlatform(request.platform).then(sendResponse, () => sendResponse({ reason: 'blocked' }));
     return true;
+  }
+
+  // Popup açılınca sorar: süren alma işlemi var mı
+  if (request.action === 'runningClaims') {
+    sendResponse([...claimJobs.keys()]);
+    return false;
   }
   
   // EKLENEN GERÇEK VERİLİ TEST KISMI
   if (request.action === 'testWebhook') {
     // Eklentinin hafızasındaki o anki GÜNCEL listeyi çekiyoruz
     chrome.storage.local.get(['games'], (data) => {
-        const currentGames = data.games || {};
-        
-        // Epic, Steam ve Fab'da bulduğu gerçek oyunları tek bir havuzda birleştir
-        const realGames = [
-            ...(currentGames.epic || []),
-            ...(currentGames.steam || []),
-            ...(currentGames.fab || [])
-        ];
+        // Epic, Steam ve Fab'da bulduğu gerçek oyunları tek bir havuzda birleştir (süresi dolanlar hariç)
+        const realGames = allOf(data.games).filter(isStillActive);
 
         if (realGames.length === 0) {
             // Eğer o an eklentinin listesi tamamen boşsa sahte uyarı at

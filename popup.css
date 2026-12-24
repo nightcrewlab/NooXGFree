@@ -443,6 +443,33 @@ body {
 .card-slot.has-note .game-end-date { display: none; }
 .card-slot.is-claimed.has-note .game-info-overlay { opacity: 1; }
 
+/* ---------- Yakında ---------- */
+.upcoming-list { display: grid; gap: 6px; padding-bottom: 6px; }
+.upcoming-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px 6px 6px;
+  color: inherit;
+  text-decoration: none;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  transition: border-color 0.2s;
+}
+.upcoming-row:hover { border-color: var(--line-strong); }
+.upcoming-row img { width: 30px; height: 40px; object-fit: cover; border-radius: 6px; background: var(--surface-3); }
+.upcoming-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.upcoming-date { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+
 /* ---------- Settings ---------- */
 .settings-panel {
   padding: 16px;
@@ -485,6 +512,16 @@ input[type="text"]:focus {
 select option { background: var(--surface-2); color: var(--text); }
 
 .hint { margin-top: 6px; font-size: 11px; color: var(--text-dim); }
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.check-row input { width: 15px; height: 15px; accent-color: var(--accent); }
 
 .btn-row { display: grid; grid-template-columns: 1fr 1.4fr; gap: 8px; }
 
@@ -556,6 +593,7 @@ select option { background: var(--surface-2); color: var(--text); }
   text-align: center;
 }
 #lastUpdate { font-size: 11px; color: var(--text-dim); }
+.scan-warning { margin-top: 3px; font-size: 11px; color: var(--warn); }
 
 /* ---------- Reduced motion ---------- */
 @media (prefers-reduced-motion: reduce) {

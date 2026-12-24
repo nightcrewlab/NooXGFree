@@ -56,6 +56,11 @@
         <p class="hint" data-i18n="webhook_hint">Yeni bedava oyunlar bu Discord kanalına gönderilir.</p>
       </div>
 
+      <label class="check-row">
+        <input type="checkbox" id="notifyToggle">
+        <span data-i18n="notify_label">Yeni içerik gelince masaüstü bildirimi göster</span>
+      </label>
+
       <div class="btn-row">
         <button id="saveSettingsBtn" class="btn-primary" data-i18n="webhook_save">Kaydet</button>
         <button id="testWebhookBtn" class="btn-secondary" data-i18n="webhook_test">Test mesajı gönder</button>
@@ -117,6 +122,10 @@
           </div>
           <div id="fabGames" class="games-grid"></div>
         </div>
+        <div id="upcomingSection" class="platform-section" hidden>
+          <h3 class="platform-title" data-i18n="upcoming">Yakında bedava</h3>
+          <div id="upcomingGames" class="upcoming-list"></div>
+        </div>
       </div>
 
       <div id="loading" class="loading" hidden>
@@ -132,6 +141,7 @@
 
     <footer class="footer">
       <span id="lastUpdate">…</span>
+      <p id="scanWarning" class="scan-warning" role="status" hidden></p>
     </footer>
   </div>
   <script src="popup.js"></script>
